@@ -101,10 +101,28 @@ func actorMappingCachePath() string {
 // actorMappingUpstreamURLs 是上游地址，按可用性排序（与 gfriends 同一套思路）：
 // jsdelivr 是 CDN，国内多数网络可达；raw.githubusercontent.com 走 GitHub 自己的
 // 基础设施，两个都挂的概率远小于其中任一个。
+//
+// ⚠️ 上游在 2026-12-02 改了**文件名与结构**，两条都要记住：
+//   - 文件名 `mapping_actor.xml` → `actor-mapping.xml`（旧名现在 404）；
+//   - 根节点 `<actor>` → `<actor-mapping>`，中间多一层 `<actor>` 包裹，
+//     并新增 `<actor-blacklist>` 与 page_id / tmdb_id / verified / bio_graphy 属性；
+//   - 条数 26,088 → 27,990，体积 3.0 MB → 8.7 MB（大头是 bio_graphy，本项目不消费）。
+//
+// 旧文件名留在列表末尾当兜底：上游万一改回去（或者某个镜像还停在旧版），
+// 用户点一次更新就能自愈，不需要等下一个版本。404 的代价只有几百毫秒。
 var actorMappingUpstreamURLs = []string{
+	"https://cdn.jsdelivr.net/gh/li-peifeng/Jav-Actors-Mapping@main/actor-mapping.xml",
+	"https://raw.githubusercontent.com/li-peifeng/Jav-Actors-Mapping/main/actor-mapping.xml",
 	"https://cdn.jsdelivr.net/gh/li-peifeng/Jav-Actors-Mapping@main/mapping_actor.xml",
 	"https://raw.githubusercontent.com/li-peifeng/Jav-Actors-Mapping/main/mapping_actor.xml",
 }
+
+// maxActorMappingBytes 是下载上限。
+//
+// 别按「当前文件多大」贴着设：上游 2026-12 那次从 3.0 MB 涨到 8.7 MB，
+// 而当时的线是 8 MB —— 于是「地址改对了」也照样失败，只是失败理由变成
+// 解析错误（截断在半个标签上），比 404 更难查。留一倍余量。
+const maxActorMappingBytes = 32 << 20
 
 // actorMappingEntry 是一条映射记录。
 type actorMappingEntry struct {
@@ -416,7 +434,7 @@ func (a *App) refreshActorMapping(ctx context.Context) (*actorMappingStatus, err
 	return nil, fmt.Errorf("更新失败，仍在用当前这份数据：%w", lastErr)
 }
 
-// fetchMappingBytes 取一份映射表（带浏览器 UA，上限 8 MB）。
+// fetchMappingBytes 取一份映射表（带浏览器 UA，上限 maxActorMappingBytes）。
 func fetchMappingBytes(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -432,9 +450,15 @@ func fetchMappingBytes(ctx context.Context, client *http.Client, rawURL string) 
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	raw, err := readAllLimit(resp.Body, 8<<20)
+	// 多读一个字节：`readAllLimit` 是**静默截断**的，截在半个标签上只会得到
+	// 一条含糊的解析错误。宁可自己多读 1 字节，把「超限」说清楚。
+	raw, err := readAllLimit(resp.Body, maxActorMappingBytes+1)
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxActorMappingBytes {
+		return nil, fmt.Errorf("响应超过 %d MB 上限（上游文件是不是又变大了？改 maxActorMappingBytes）",
+			maxActorMappingBytes>>20)
 	}
 	if len(raw) == 0 {
 		return nil, errors.New("响应为空")
@@ -543,7 +567,24 @@ func parseActorMappingXML(raw []byte) ([]actorMappingEntry, error) {
 			return nil, fmt.Errorf("XML 解析失败（第 %d 行第 %d 列附近）：%w", line, col, err)
 		}
 		se, ok := tok.(xml.StartElement)
-		if !ok || se.Name.Local != "a" {
+		if !ok {
+			continue
+		}
+		// 上游 2026-12 的新结构里 `<a>` 外面多包了一层 `<actor>`，这里扫的是
+		// **任意位置**的 `<a>`，所以那层包裹不影响解析（老结构照样能吃）。
+		//
+		// 但 `<actor-blacklist>` 必须显式跳过：它的语义和这张索引正好相反
+		// （「这些写法不该当成演员」），目前是空节点，将来填了 `<a>` 条目的话
+		// 一旦被收进来，就会把上游明确排除的名字变成可匹配对象。
+		if se.Name.Local == "actor-blacklist" {
+			var ignored struct{}
+			if err := dec.DecodeElement(&ignored, &se); err != nil {
+				line, col := dec.InputPos()
+				return nil, fmt.Errorf("跳过 actor-blacklist 失败（第 %d 行第 %d 列附近）：%w", line, col, err)
+			}
+			continue
+		}
+		if se.Name.Local != "a" {
 			continue
 		}
 		var node struct {

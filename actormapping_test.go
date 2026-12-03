@@ -423,3 +423,142 @@ func TestMappingAliasesIgnoreAliasMemoSwitch(t *testing.T) {
 		t.Errorf("查询词 = %q，期望原样", src.calls[0].name)
 	}
 }
+
+// ---------- 上游 2026-12 改格式（v1.12.1）----------
+
+// fixtureMappingXMLNested 造上游**新版**结构的映射表：
+// 根节点 `<actor-mapping>`，`<a>` 包在 `<actor>` 里，另带一个 `<actor-blacklist>`。
+//
+// 2026-12-02 上游把 mapping_actor.xml（3.0 MB，根节点 `<actor>`）换成了
+// actor-mapping.xml（8.7 MB，根节点 `<actor-mapping>`）。旧名字现在 404，
+// 所以「更新」这条链在两个地方会一起断：地址没了、体积也超了原来的 8 MB 线。
+func fixtureMappingXMLNested(n int) []byte {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n<actor-mapping>\n  <actor>\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "    <a zh_cn=\"嵌套甲%d\" zh_tw=\"嵌套甲%d\" jp=\"ネスト甲%d\" keyword=\"嵌套甲%d,NestA%d\" page_id=\"p%d\" verified=\"1\" />\n",
+			i, i, i, i, i, i)
+	}
+	b.WriteString("  </actor>\n")
+	// 黑名单里也放一条：它的名字**不许**进索引 —— 上游的语义是「这些不该当演员」，
+	// 收进来就等于把明确排除的名字变成可匹配对象。
+	b.WriteString("  <actor-blacklist>\n")
+	b.WriteString(`    <a zh_cn="黑名单甲" jp="ブラックリスト甲" keyword="黑名单甲" />` + "\n")
+	b.WriteString("  </actor-blacklist>\n</actor-mapping>\n")
+	return []byte(b.String())
+}
+
+func TestActorMappingParsesNestedUpstreamFormat(t *testing.T) {
+	raw := fixtureMappingXMLNested(mappingMinEntries + 3)
+	entries, err := parseActorMappingXML(raw)
+	if err != nil {
+		t.Fatalf("解析新版结构失败：%v", err)
+	}
+	if len(entries) != mappingMinEntries+3 {
+		t.Fatalf("解析出 %d 条，期望 %d 条（黑名单那条不该算进来）", len(entries), mappingMinEntries+3)
+	}
+	for _, e := range entries {
+		if e.ZhCN == "黑名单甲" || e.JP == "ブラックリスト甲" {
+			t.Fatalf("actor-blacklist 里的条目被当成正常记录收进来了：%+v", e)
+		}
+	}
+	// 别名照常切开，page_id / verified 这些新属性不该干扰解析
+	if !slices.Contains(entries[0].Keywords, "NestA0") || entries[0].JP != "ネスト甲0" {
+		t.Errorf("条目内容不对：%+v", entries[0])
+	}
+	// 建索引、按中文名查得到日文写法 —— 新结构走完整条链
+	m := newActorMappingFromBytes(raw)
+	if e, _ := m.lookup("嵌套甲7"); e == nil || e.JP != "ネスト甲7" {
+		t.Errorf("新结构下「嵌套甲7」应当查到「ネスト甲7」，实际 %+v", e)
+	}
+}
+
+func TestActorMappingStillParsesOldFormat(t *testing.T) {
+	// 老结构（根节点 `<actor>`，`<a>` 直接挂在下面）必须继续可解析：
+	// 用户 cache 里存着旧文件、或者某个镜像还停在旧名字，都要能起来。
+	raw := fixtureMappingXML(mappingMinEntries)
+	entries, err := parseActorMappingXML(raw)
+	if err != nil || len(entries) != mappingMinEntries {
+		t.Fatalf("老结构应当照样解析：entries=%d err=%v", len(entries), err)
+	}
+}
+
+func TestRefreshActorMappingFallsBackToNextURL(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("EMBYME_HOME", dir)
+	store, err := NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	a := &App{store: store}
+
+	good := fixtureMappingXMLNested(mappingMinEntries + 2)
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r) // 上游改名之后，旧地址就是这个响应
+	}))
+	defer bad.Close()
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write(good)
+	}))
+	defer ok.Close()
+
+	restore := actorMappingUpstreamURLs
+	actorMappingUpstreamURLs = []string{bad.URL, ok.URL}
+	defer func() { actorMappingUpstreamURLs = restore }()
+
+	st, err := a.refreshActorMapping(context.Background())
+	if err != nil {
+		t.Fatalf("第一个地址 404 时应当自动换下一个：%v", err)
+	}
+	if st.Entries != mappingMinEntries+2 || st.Source != mappingSourceCache {
+		t.Errorf("更新后状态不对：%+v", st)
+	}
+	// 记下的必须是**真正用到的**那个地址，否则出了问题时看不出是哪一路给的
+	if st.FromURL != ok.URL {
+		t.Errorf("FromURL = %q，期望 %q", st.FromURL, ok.URL)
+	}
+}
+
+func TestRefreshActorMappingAcceptsLargeUpstream(t *testing.T) {
+	// 上游已经从 3.0 MB 涨到 8.7 MB，而当时的下载上限是 8 MB —— 静默截断，
+	// 表现成「解析失败」，比 404 更难查。这里喂一份超过 8 MB 的合法数据，
+	// 保证上限真的跟上去了（改小 maxActorMappingBytes 会让这条红）。
+	dir := t.TempDir()
+	t.Setenv("EMBYME_HOME", dir)
+	store, err := NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	a := &App{store: store}
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n<actor-mapping>\n  <actor>\n")
+	pad := strings.Repeat("あ", 150) // 每条塞点内容，把体积撑到 MB 级
+	// 两个条件要一起满足：体积超过老的 8 MB 线，**且**条数过 mappingMinEntries 阈值 ——
+	// 只撑体积的话条目会大而稀，撞上的是「条数不够」那条分支，测不到体积上限。
+	for i := 0; b.Len() < 9<<20 || i < mappingMinEntries+10; i++ {
+		fmt.Fprintf(&b, "    <a zh_cn=\"大文件甲%d\" jp=\"ビッグ甲%d\" keyword=\"ビッグ甲%d,%s\" />\n", i, i, i, pad)
+	}
+	b.WriteString("  </actor>\n</actor-mapping>\n")
+	raw := []byte(b.String())
+	if len(raw) <= 8<<20 {
+		t.Fatalf("夹具只有 %d 字节，没超过老的 8 MB 线，测不到要测的东西", len(raw))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+	restore := actorMappingUpstreamURLs
+	actorMappingUpstreamURLs = []string{srv.URL}
+	defer func() { actorMappingUpstreamURLs = restore }()
+
+	st, err := a.refreshActorMapping(context.Background())
+	if err != nil {
+		t.Fatalf("%d 字节的映射表应当能收下：%v", len(raw), err)
+	}
+	if st.Entries < mappingMinEntries {
+		t.Errorf("条数不对：%d", st.Entries)
+	}
+}

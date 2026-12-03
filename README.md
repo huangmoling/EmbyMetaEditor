@@ -187,6 +187,14 @@ API Key 在 Emby 后台「高级 → API 密钥」生成。**它是服务器级�
 v1.12.0 把这张对照表**编译进程序**（`data/actor_mapping.xml` → `//go:embed`，2.6 万条，
 来源 [li-peifeng/Jav-Actors-Mapping](https://github.com/li-peifeng/Jav-Actors-Mapping) 的
 `mapping_actor.xml`）：`zh_cn` / `zh_tw` / `jp` / `keyword`（逗号分隔的旧艺名、罗马音、假名）。
+
+> 上游在 **2026-12-02** 改了文件名与结构：`mapping_actor.xml` → **`actor-mapping.xml`**，
+> 根节点 `<actor>` → `<actor-mapping>`，`<a>` 外面多包一层 `<actor>`，另加了一个
+> `<actor-blacklist>` 与 `page_id` / `tmdb_id` / `verified` / `bio_graphy` 属性；
+> 条数 26,088 → 27,990，体积 3.0 MB → 8.7 MB（大头是 `bio_graphy`，本项目不消费）。
+> v1.12.1 起两条路都跟着改了：地址名单里新名字在前、旧名字留在末尾当兜底；
+> 解析器扫任意位置的 `<a>`，所以新旧结构都能吃，但会**显式跳过 `<actor-blacklist>`**
+> —— 那是「这些写法不该当成演员」，收进来等于把上游明确排除的名字变成可匹配对象。
 它做两件事，且**只做这两件**：
 
 - **换查询词**：Emby 里是中文名时，自动拿这条记录的 `jp` 去搜日文站。实测 26,088 条里
@@ -213,7 +221,8 @@ v1.12.0 把这张对照表**编译进程序**（`data/actor_mapping.xml` → `//
 - **不改 Emby 里的名字。** 写入的字段归属、同步历史里的名字、别名记忆的 canonical 仍按 Emby 名走。
 
 **更新**（v1.12.0 起的第二条通道）：出厂内嵌一份基线，设置页「姓名映射表 → 从上游更新」会从
-jsdelivr / raw.githubusercontent 拉最新的 `mapping_actor.xml`，写进 `cache/actor_mapping.xml`
+jsdelivr / raw.githubusercontent 拉最新的 `actor-mapping.xml`（旧名 `mapping_actor.xml` 也在
+名单里，只是排后面），写进 `cache/actor_mapping.xml`
 并**立即生效**（不用重启）。优先级是 cache > 内嵌基线；cache 坏了就回退基线并写明原因 ——
 「更新失败导致映射表全没了」比「继续用旧数据」糟糕得多。三条校验缺一不可：拉回来的必须是
 **能解析的 XML**、条目数 **≥ 10000**、**先落盘再换内存**（写盘失败不声称成功，否则重启又变回去）。
@@ -222,7 +231,8 @@ jsdelivr / raw.githubusercontent 拉最新的 `mapping_actor.xml`，写进 `cach
 > 用户的映射表就剩 3 条，而界面只会显示「已更新」。一万条这条线拦的是「数量级不对」。
 
 发版用的基线更新走 `python tools/fetch_actor_mapping.py`（拉取 → 校验 → 逐字节写入
-`data/actor_mapping.xml`），之后**必须重新构建**才进产物。
+`data/actor_mapping.xml`），之后**必须重新构建**才进产物。脚本已跟着上游改名，`--check`
+会如实告诉你内嵌基线比上游旧多少（当前内嵌的是 2026-11 的 26,088 条快照）。
 
 > ⚠️ **上游声明**：该仓库 README 写明「本仓库内容仅适用于 AVdb，其他项目如需使用请自行评估
 > 兼容性并自行维护」，且没有 LICENSE。这里选择内嵌（与 `data/actresses_export.csv` 同一套做法），
@@ -469,9 +479,9 @@ go build -trimpath -buildvcs=false -ldflags "-s -w" -o EmbyMetaEditor.exe .
 单文件 exe：`web/`、**整份演员资料库**（`data/actresses_export.csv`，约 9.5 MB）与**姓名映射表**（`data/actor_mapping.xml`，约 3.0 MB）都用 `go:embed` 打进二进制，图标走 PE 资源（`rsrc_windows_amd64.syso`），拷走 exe 就能跑 —— 不需要额外放 CSV / XML 在旁边。`-buildvcs=false` 让构建**可复现** —— 照这条命令重建与仓库里的 `EmbyMetaEditor.exe` 逐字节一致（不加则 Go 会嵌当前 commit 的 VCS 信息，体积与哈希都会变，属正常）。产物约 **22 MB**：约 9.6 MB 的程序 + 约 9.5 MB 的资料数据 + 约 3.0 MB 的姓名映射表，CI 是按 15 MB 这条线守着「数据有没有真的进产物」的。
 
 > 仓库里的 exe **跟着 main 走**，下载链 `releases/latest/download/` 只在**发版时**更新，两者不一定同步。
-> 当前对齐 **v1.12.0**：Release 与 main 的 md5 同为 `ead2b40f1cabab6c4e50f1e1e9b8bee6`（22,275,584 字节）。
+> 当前对齐 **v1.12.1**：Release 与 main 的 md5 同为 `16820dcb0cf2c73e6709f09cf6573367`（22,276,608 字节）。
 
-`go test ./...` 共 **293 个用例**（通过 287，跳过 6），覆盖访问认证、番号归一化（含 `91CM-014` 这类数字开头番号、以及「`.mp4` 被当成番号」的误报）、javbus 解析（备用结构 / 裸 `<tr>` 片段 / 真实详情页夹具）、磁力按体积倒序、连通性诊断五种失败形态、MetaTube 字段与 provider 结构兼容、Emby 身份多级回退、图片代理主机分类与缓存、图片尺寸体积探测、人物类型参数归一化、**搜索用名字的回退与透传**（假源注入：查询词是手填名、`prof.Name` 仍是 Emby 名、手填名不进别名候选、抓取不落盘）、国产传媒四站合并与只认精确匹配、元数据编辑的「只提交改动项」语义、演员资料字段合并与写入策略、**资料完整度**（分母固定 5 且与「演员资料」面板同源（`embyProfileSnapshot`）；判空口径：空白串 / 0 / 空数组 / 空 map 都不算已填；`Person → Item` 不漏字段；接口下发的百分比与「已填 N/5」逐档核对；以及**断言发出去的 `Fields` 含全部资料字段** —— 少了它真实 Emby 就不返回该字段，界面会「一致地错」）、作品列表与库名映射、gfriends 两层 CDN 容错、**预演与真实写入逐字段一致**（`TestScrapeMovieDryRunMatchesRealWrite` / `TestCNPlanMatchesRealWrite`，含「预演一个字节都不写」）、**条目写入快照与逐字段回滚**（清空数组要发 `[]` 而不是 `null`，否则字段静默还原不了）、**离线资料库**（内嵌的 27780 条真实数据解析得出来、索引键数多于记录数、并按数据里第一条带内容的记录真的查一次；CSV 列名映射、BOM 剥与不剥两种、重名告警、空壳条目不算命中、日期与数值收敛、与别名记忆联动的正反两面、导出文件里的头像 URL 有意不映射）、**javdb 真实夹具解析**（番号只在精确匹配时才认、体积取 `data-size` 而不是页面上那行文字、`&amp;` 要还原、没有 `data-size` 时回退到 `span.meta`）、**磁力多源合并**（按 btih 去重而不是整条链接、体积倒序、一个源挂了不影响另一个）、以及 mock Emby + mock MetaTube 跑通的完整刮削链路。
+`go test ./...` 共 **297 个用例**（通过 291，跳过 6），覆盖访问认证、番号归一化（含 `91CM-014` 这类数字开头番号、以及「`.mp4` 被当成番号」的误报）、javbus 解析（备用结构 / 裸 `<tr>` 片段 / 真实详情页夹具）、磁力按体积倒序、连通性诊断五种失败形态、MetaTube 字段与 provider 结构兼容、Emby 身份多级回退、图片代理主机分类与缓存、图片尺寸体积探测、人物类型参数归一化、**搜索用名字的回退与透传**（假源注入：查询词是手填名、`prof.Name` 仍是 Emby 名、手填名不进别名候选、抓取不落盘）、国产传媒四站合并与只认精确匹配、元数据编辑的「只提交改动项」语义、演员资料字段合并与写入策略、**资料完整度**（分母固定 5 且与「演员资料」面板同源（`embyProfileSnapshot`）；判空口径：空白串 / 0 / 空数组 / 空 map 都不算已填；`Person → Item` 不漏字段；接口下发的百分比与「已填 N/5」逐档核对；以及**断言发出去的 `Fields` 含全部资料字段** —— 少了它真实 Emby 就不返回该字段，界面会「一致地错」）、作品列表与库名映射、gfriends 两层 CDN 容错、**预演与真实写入逐字段一致**（`TestScrapeMovieDryRunMatchesRealWrite` / `TestCNPlanMatchesRealWrite`，含「预演一个字节都不写」）、**条目写入快照与逐字段回滚**（清空数组要发 `[]` 而不是 `null`，否则字段静默还原不了）、**离线资料库**（内嵌的 27780 条真实数据解析得出来、索引键数多于记录数、并按数据里第一条带内容的记录真的查一次；CSV 列名映射、BOM 剥与不剥两种、重名告警、空壳条目不算命中、日期与数值收敛、与别名记忆联动的正反两面、导出文件里的头像 URL 有意不映射）、**javdb 真实夹具解析**（番号只在精确匹配时才认、体积取 `data-size` 而不是页面上那行文字、`&amp;` 要还原、没有 `data-size` 时回退到 `span.meta`）、**磁力多源合并**（按 btih 去重而不是整条链接、体积倒序、一个源挂了不影响另一个）、以及 mock Emby + mock MetaTube 跑通的完整刮削链路。
 
 > mock Emby 是**按真实 4.9 构建的行为建模**的，不是「理想 Emby」：读详情只认用户作用域路由（全局路径 404）、写操作只认全局路径、`POST /Items/{id}` 整对象替换、图片上传只收 base64 文本、列表不返回 `SortName`、`/Persons` 传非法 GUID 会 500。线上踩过的坑因此能在单测里复现。
 >
@@ -537,10 +547,10 @@ docker run --rm -p 8097:8097 -e EMBYME_AUTH_PASSWORD=你的密码 -v emby-data:/
 `.github/workflows/docker.yml` 在**打 `v*` tag 时**自动构建 `linux/amd64` + `linux/arm64` 并推送，也可在 Actions 手动触发（改完 Dockerfile 想先验一次）。首次需配两个 secret：`DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`（权限 Read & Write）。
 
 ```bash
-git tag v1.12.0 && git push origin v1.12.0
+git tag v1.12.1 && git push origin v1.12.1
 ```
 
-镜像标签由 tag 推导：`v1.12.0` → `1.12.0` / `1.12` / `1` / `latest`（`latest` 跟最新正式版）。**手动触发没有 tag 可比，只推 `latest`**。镜像名固定 `<DOCKERHUB_USERNAME>/emby-meta-editor`，换 Docker Hub 用户名只动 secret。
+镜像标签由 tag 推导：`v1.12.1` → `1.12.1` / `1.12` / `1` / `latest`（`latest` 跟最新正式版）。**手动触发没有 tag 可比，只推 `latest`**。镜像名固定 `<DOCKERHUB_USERNAME>/emby-meta-editor`，换 Docker Hub 用户名只动 secret。
 
 > **Docker Hub 用户名 `aag111` ≠ GitHub 用户名 `huangmoling`**，别照搬。手动触发构建的 `revision` = 触发时的 `main` HEAD，**之后再往 main 提交镜像就落后了** —— `verify_docker_image.py` 会如实报 FAIL，重新触发即可。dispatch 镜像的版本标签是 `latest`，所以那个脚本改从**镜像对应提交的 `version.go`** 取版本串来比，而不是拿 `latest` 拼 `vlatest`。
 >
@@ -693,7 +703,8 @@ Dockerfile           Docker 镜像定义（两阶段，静态链接）
 
 | 设置页点了「保存全部设置」，页面显示的还是保存**前**的样子 | `loadConfig()` 只回填**登录页**那几个字段，设置页是切到「设置」时才画的 —— 保存之后没有任何人重画它。用户的第一反应是「没保存成功」，然后再点一次 | `saveSettings()` 保存成功后补一次 `fillSettings()`；`check_frontend.py` 静态钉住「保存后必须重画」。这条是 `tools/verify_offline_lib.py` 抓出来的 —— 只读接口返回 200 是看不出来的。（现在它守的是另一件事：填了新密钥点保存，密钥框还留着刚输入的**明文**。） |
 | 给 `/Persons` 加字段时改了结构体，却忘了改 `Fields` | 结构体加了、JSON 标签也对、mock 照样把值返回给你 —— 单测全绿。但真实 Emby **只返回 `Fields` 里列出的字段**（实测不带 `Fields` 时返回体连 `ProviderIds` 都没有），线上表现为「所有人的资料完整度都是 0%」：不报错、不崩溃、界面也正常，只是没数 | 字段清单收进 `emby.go` 的 `personListFields` 常量（唯一出处，注释里写着实测数字）；mock 记下最近一次 `/Persons` 收到的 `Fields`，`TestHandlePersonsRequestsProfileFields` 断言含全体字段；`verify_profile_completeness.py` 再拿 Emby 条目做独立参照核对**非零档位** —— 全 0% 的抽样是「一致地错」，证明不了任何事 |
-| 从 GitHub clone 下来的 `mapping_actor.xml` 与上游原始字节**不一致**（体积差正好是行数） | 本机 `core.autocrlf=true`，checkout 时把 LF 换成了 CRLF。`.gitattributes` 的 `data/** -text` 只保**仓库自己 checkout** 的那一份，保不了你手工 `cp` 进来的文件 | 数据一律用 `tools/fetch_actor_mapping.py` 拉原始字节写盘（它按二进制写，不做换行/编码转换），别从 clone 的目录里拷。XML 解析吃得下 CRLF，所以这类错「不报错、只是字节变了」，最容易被当成没问题 |
+| 设置页「姓名映射表 → 从上游更新」报 `HTTP 404` | 上游 2026-12-02 把 `mapping_actor.xml` **改名**成 `actor-mapping.xml`（raw / jsdelivr 都是按路径取文件，名字没了就是 404） | v1.12.1 起地址名单新名字在前、旧名字留末尾兜底，一个更新周期内自愈；同时把下载上限从 8 MB 提到 32 MB —— 新文件 8.7 MB，撞上旧上限时**不会**报「文件太大」，而是被静默截断成半截 XML，只得到一句含糊的解析错误 |
+| 从 GitHub clone 下来的 `actor-mapping.xml` 与上游原始字节**不一致**（体积差正好是行数） | 本机 `core.autocrlf=true`，checkout 时把 LF 换成了 CRLF。`.gitattributes` 的 `data/** -text` 只保**仓库自己 checkout** 的那一份，保不了你手工 `cp` 进来的文件 | 数据一律用 `tools/fetch_actor_mapping.py` 拉原始字节写盘（它按二进制写，不做换行/编码转换），别从 clone 的目录里拷。XML 解析吃得下 CRLF，所以这类错「不报错、只是字节变了」，最容易被当成没问题 |
 | 从**登录页**的高级配置连一次 Emby，设置页里的「自动刷新」「覆盖已有图片」两个开关被静默关掉 | 登录页那份配置只发一部分键（不含这两项），而 `handleSaveConfig` 当时对布尔项是直接 `c.X = in.X` —— 布尔值反序列化后，「键不在」和「键在且为 false」**长得一模一样**，没提交的键被零值覆盖 | 改成「**请求里出现过这个键才覆盖**」：先读一遍原始 body 收集出现过的 key，再逐项覆盖。`TestSaveConfigKeepsAbsentKeys` 正反两面钉住：缺键不清空、显式 `false` 必须真的关掉 |
 | javdb 抓几次之后开始返回 403，但页面里没有 Cloudflare 的特征 | 那不是 Cloudflare 挑战，是 javdb **自己的限频**：响应体只有一句「操作過於頻繁，請等一会再試」。当挑战处理会去翻 Cookie，翻到天亮也没用 | `JavDB.get()` 单独识别这句话，提示「已自动放慢重试，一直如此就把请求间隔调大」；客户端**整批抓取只建一次**（限速器是实例级的，逐条新建等于每条都从零计时） |
 | 删掉「媒体库体检」之后，某个界面上还留着一个必然 404 的入口 | 删功能最典型的漏法是删一半：后端路由删了、前端导航和渲染函数还在（或者反过来）。两边都能编译通过、测试也能全绿 —— 只有用户点进去才发现 | 三层一起守：`check_frontend.py` 静态扫（导航、按钮、渲染函数、接口路径），CI 在**产物里反向 grep** 必须消失的字面量（v1.7.0 的「媒体库体检」「hchip」；v1.10.0 的「人物归并」「查找重复人物」「离线演员资料库」「stOffOn」），`verify_docker_image.py` 也对内嵌前后端做同样的反向断言 |

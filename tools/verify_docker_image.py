@@ -377,6 +377,11 @@ def check_embedded_backend(blob):
         ("GET /api/profile/mapping", "映射表状态路由（v1.12.0）"),
         ("POST /api/profile/mapping/refresh", "映射表在线更新路由（v1.12.0）"),
         ("mappingNameCandidates", "头像链的映射表补名（v1.12.0）"),
+        # v1.12.1：上游把 mapping_actor.xml 改名为 actor-mapping.xml。
+        # 这条断言的意义是「镜像里的更新通道指向新名字」—— 拉的是别人维护的仓库，
+        # 地址写在字符串常量里，编译器没法提示它 404 了，只有实查产物才知道。
+        ("@main/actor-mapping.xml", "映射表上游新地址（v1.12.1）"),
+        ("actor-blacklist", "跳过上游的 actor-blacklist（v1.12.1）"),
         ("fetchActorProfileWith", "可注入资料源的抓取入口（v1.5.0）"),
         # v1.6.0：预演 / 条目快照回滚 / 诊断包三条后端链路。
         # 断言的都是**源码里真实存在的字面量**（加之前先在产物里 grep 过一遍）。

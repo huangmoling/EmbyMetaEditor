@@ -13,14 +13,17 @@
 两者都要有：只做 1 的话，新装的用户拿到的是发布当时的快照；只做 2 的话，
 用户想更新就得等下一个版本。
 
-上游：github.com/li-peifeng/Jav-Actors-Mapping 的 mapping_actor.xml（精简表，
-只有 zh_cn / zh_tw / jp / keyword 四个属性）。注意上游 README 写明该数据
+上游：github.com/li-peifeng/Jav-Actors-Mapping 的 **actor-mapping.xml**（2026-12-02 起；
+此前叫 mapping_actor.xml，旧名已 404）。根节点 `<actor-mapping>`，`<a>` 条目包在
+`<actor>` 里，属性为 zh_cn / zh_tw / jp / keyword（另有 page_id、tmdb_id、verified、
+bio_graphy，本项目不消费）。注意上游 README 写明该数据
 「仅适用于 AVdb」，本项目按「随产物分发」使用 —— 这是使用方明确接受的取舍，
 边界写在 README 与 actormapping.go 的文件头。
 
 校验（都通过才写盘，避免把错误页/半截文件当成数据）：
-  - 能按 XML 解析，根节点是 actor 或 actor-mapping；
-  - <a> 条目数 ≥ 10000（上游实测 2.6 万条，这条线拦的是数量级不对）。
+  - 能按 XML 解析，根节点是 actor-mapping（也兼容旧的 actor）；
+  - <a> 条目数 ≥ 10000（上游实测 2.8 万条，这条线拦的是数量级不对）；
+  - 每条都有 jp，且 `<actor-blacklist>` 底下的条目**不计入**。
 
 用法：
     python tools/fetch_actor_mapping.py              # jsdelivr → raw.githubusercontent 依次尝试
@@ -38,7 +41,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "actor_mapping.xml")
 
 # 与 actormapping.go 的 actorMappingUpstreamURLs 保持一致（jsdelivr 优先：国内可达性更好）。
+# 旧文件名 mapping_actor.xml 留在末尾当兜底：上游若改回去，这里也能自愈。
 UPSTREAMS = [
+    "https://cdn.jsdelivr.net/gh/li-peifeng/Jav-Actors-Mapping@main/actor-mapping.xml",
+    "https://raw.githubusercontent.com/li-peifeng/Jav-Actors-Mapping/main/actor-mapping.xml",
     "https://cdn.jsdelivr.net/gh/li-peifeng/Jav-Actors-Mapping@main/mapping_actor.xml",
     "https://raw.githubusercontent.com/li-peifeng/Jav-Actors-Mapping/main/mapping_actor.xml",
 ]
@@ -57,6 +63,15 @@ def fetch(url):
         return r.read()
 
 
+def _under_blacklist(root, node):
+    """判断某个 <a> 是不是挂在 <actor-blacklist> 底下（ElementTree 没有 parent 指针）。"""
+    for bl in root.iter("actor-blacklist"):
+        for child in bl.iter("a"):
+            if child is node:
+                return True
+    return False
+
+
 def validate(raw, where):
     """解析并核对条目数；返回 (条目数, 键数)。不通过就抛异常。"""
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -67,7 +82,9 @@ def validate(raw, where):
         raise SystemExit(f"{where}：不是合法的 XML（{e}）—— 多半是错误页或半截文件")
     if root.tag not in ("actor", "actor-mapping"):
         raise SystemExit(f"{where}：根节点是 <{root.tag}>，期望 <actor> 或 <actor-mapping>")
-    rows = root.findall("a")
+    # 新版把条目包在 <actor> 里（旧版直接挂在根节点下），所以用 .//a；
+    # 但 <actor-blacklist> 里的必须排除 —— 那是「不该当演员」的名字，语义正好相反。
+    rows = [r for r in root.iter("a") if not _under_blacklist(root, r)]
     if len(rows) < MIN_ENTRIES:
         raise SystemExit(f"{where}：只有 {len(rows)} 条 <a>（阈值 {MIN_ENTRIES}）—— 拒绝覆盖")
     for r in rows:
